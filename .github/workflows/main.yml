@@ -1,0 +1,54 @@
+name: Application check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', 'pom.xml', '.github/workflows/main.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: inventory_test
+          MYSQL_USER: inventory
+          MYSQL_PASSWORD: local-test-only
+          MYSQL_ROOT_PASSWORD: local-root-only
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping" --health-interval=5s --health-timeout=3s --health-retries=20
+    env:
+      SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/inventory_test?allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: inventory
+      SPRING_DATASOURCE_PASSWORD: local-test-only
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and run tests
+        run: mvn -B -ntp clean verify
+      - name: Start application and verify HTML
+        run: |
+          set -eu
+          java -jar target/*.jar --server.address=127.0.0.1 --server.port=8097 > "$RUNNER_TEMP/startup.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..90}; do
+            kill -0 "$pid" 2>/dev/null || break
+            if curl -fsL --max-time 4 http://127.0.0.1:8097/login.html -o "$RUNNER_TEMP/page" && grep -qi '<html' "$RUNNER_TEMP/page"; then
+              echo "Application returned HTML"
+              curl -fsS http://127.0.0.1:8097/supplier.html | grep -i supplier > /dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          grep -E 'Exception|Caused by|APPLICATION FAILED' "$RUNNER_TEMP/startup.log" | tail -12 || true
+          exit 1
