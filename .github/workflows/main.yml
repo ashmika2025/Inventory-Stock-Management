@@ -26,15 +26,17 @@ jobs:
       SPRING_DATASOURCE_PASSWORD: local-test-only
       SPRING_JPA_HIBERNATE_DDL_AUTO: update
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
       - name: Build and run tests
         run: mvn -B -ntp clean verify
+      - name: Install browser test tools
+        run: python -m pip install --quiet playwright==1.51.0
       - name: Start application and verify HTML
         run: |
           set -eu
@@ -46,9 +48,51 @@ jobs:
             if curl -fsL --max-time 4 http://127.0.0.1:8097/login.html -o "$RUNNER_TEMP/page" && grep -qi '<html' "$RUNNER_TEMP/page"; then
               echo "Application returned HTML"
               curl -fsS http://127.0.0.1:8097/supplier.html | grep -i supplier > /dev/null
+          mkdir -p "$GITHUB_WORKSPACE/preview"
+          cd "$GITHUB_WORKSPACE/preview"
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(channel="chrome")
+              for key, width, height in [('d',1440,960),('m',390,844)]:
+                  page = browser.new_page(viewport=dict(width=width,height=height), is_mobile=key=='m')
+                  for index, route in enumerate(["supplier.html","product.html","inventory.html","transaction.html","login.html"]):
+                      response = page.goto('http://127.0.0.1:8097/'+route, wait_until='domcontentloaded')
+                      assert response.ok, (route,response.status)
+                      page.wait_for_timeout(1800)
+                      assert len(page.locator('body').inner_text().strip())>8, route
+                      print(route,key,page.title(),page.evaluate('document.documentElement.scrollWidth'),width)
+                      page.screenshot(path=f'{index}-{key}.png', animations='disabled', timeout=20000)
+                  page.close()
+              browser.close()
+          PY
+          cat > index.html <<'HTML'
+          <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Inventory Stock Management | Ashmika Dilshan</title>
+          <style>*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#12203b;font:16px/1.55 system-ui}main{max-width:1250px;margin:auto;padding:3vw}header,nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.6rem}header{font-size:14px;font-weight:650;border-bottom:1px solid #d3dce8;padding:16px 0}h1{font-size:clamp(29px,4vw,52px);line-height:1.08;letter-spacing:-.045em;margin:28px 0 10px}p{color:#495970;margin:0 0 20px}a{color:#174996}button{font:inherit;border:1px solid #c9d4e6;border-radius:9px;padding:7px 13px;background:white;color:inherit;cursor:pointer;margin:2px}button[aria-pressed=true]{background:#15294d;border-color:#15294d;color:white}img{width:100%;display:block;border-radius:12px;box-shadow:0 6px 28px #0d224717;margin:18px auto}img.phone{max-width:390px}footer{padding:14px 0 36px;color:#49607b;font-size:14px}</style>
+          <main><header><span>Ashmika Dilshan &nbsp; / &nbsp; SLIIT</span><a href="https://github.com/ashmika2025/Inventory-Stock-Management">Source code ↗</a></header><h1>Inventory Stock Management</h1>
+          <p>Supplier management and inventory workflows · Team project</p>
+          <nav><div id="screens"></div><div><button id="desk">Desktop</button><button id="mob">Mobile</button></div></nav>
+          <a id="zoom"><img id="view" alt="Application preview"></a><footer>Read-only screenshots from the running Java app. Tap an image for full size. <a href="https://github.com/ashmika2025/Inventory-Stock-Management/actions">Build history</a></footer></main>
+          <script>const names=["Suppliers","Products","Inventory","Transactions","Sign in"],q=id=>document.getElementById(id);let current=0,mobile=matchMedia('(max-width:640px)').matches;function draw(){const url=current+(mobile?'-m.png':'-d.png');q('view').src=q('zoom').href=url;q('view').className=mobile?'phone':'';q('view').alt=names[current]+' '+(mobile?'mobile':'desktop')+' preview';q('mob').setAttribute('aria-pressed',mobile);q('desk').setAttribute('aria-pressed',!mobile);Array.from(q('screens').children).forEach((b,i)=>b.setAttribute('aria-pressed',i===current))}names.forEach((s,i)=>{let b=document.createElement('button');b.textContent=s;b.onclick=()=>{current=i;draw()};q('screens').append(b)});q('desk').onclick=()=>{mobile=false;draw()};q('mob').onclick=()=>{mobile=true;draw()};draw()</script></html>
+          HTML
               exit 0
             fi
             sleep 1
           done
           grep -E 'Exception|Caused by|APPLICATION FAILED' "$RUNNER_TEMP/startup.log" | tail -12 || true
           exit 1
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: preview
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
